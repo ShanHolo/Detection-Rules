@@ -1,0 +1,42 @@
+// Microsoft Sentinel / Log Analytics, SecurityEvent. Retrospective hunt.
+// Based on Andrew Schwartz's experimental Sigma correlation (Huntress Labs):
+// https://gist.github.com/4ndr3w6/f145c029cba3dadc64c6caeb9c4357f1
+// Requires successful file-system auditing, matching file/folder SACLs and ingestion of 4663.
+// Covers the default Windows and .NET 4.x ASP.NET locations described in the source.
+let Lookback = 7d;
+let Window = 10s;
+let IisWorker = @"(?i)^[a-z]:\\windows\\(system32|syswow64)\\inetsrv\\w3wp\.exe$";
+let VbCompiler = @"(?i)^[a-z]:\\windows\\microsoft\.net\\framework(64)?\\v4\.0\.30319\\vbc\.exe$";
+let WebAdminPage = @"(?i)^[a-z]:\\windows\\winsxs\\(amd64|x86)_netfx4-aspnet_webadmin_b03f5f7f11d50a3a_4\.0\.[0-9]+\.[0-9]+_none_[0-9a-f]{16}\\default\.aspx$";
+let CodegenRoot = @"(?i)^[a-z]:\\windows\\microsoft\.net\\framework(64)?\\v4\.0\.30319\\temporary asp\.net files\\";
+let GeneratedFile = @"(?i)\\(app_web_[^\\]+\.dll|[^\\]+\.(vb|rsp|cmdline))$";
+let FileAudit = SecurityEvent
+    | where TimeGenerated >= ago(Lookback) and EventID == 4663 and ObjectType =~ "File"
+    | where isnotempty(Computer) and isnotempty(SubjectLogonId)
+    | project TimeGenerated, Computer, SubjectLogonId, ObjectName, ProcessName, AccessMask,
+              RecordNumber = tolong(EventRecordId);
+let Reads = FileAudit
+    | where ObjectName endswith @"\default.aspx" and ObjectName has "WinSxS"
+    | where ObjectName matches regex WebAdminPage and ProcessName matches regex IisWorker
+    // ReadData (bit 0) also matches when other rights were used.
+    | where AccessMask matches regex @"(?i)^0x[0-9a-f]*[13579bdf]$"
+    | project Computer, SubjectLogonId, ReadTime = TimeGenerated, ReadRecord = RecordNumber,
+              PagePath = ObjectName
+    // Include the next time bucket for writes crossing a bucket boundary.
+    | extend Buckets = pack_array(bin(ReadTime, Window), bin(ReadTime, Window) + Window)
+    | mv-expand Bucket = Buckets to typeof(datetime);
+let Writes = FileAudit
+    | where ObjectName contains @"\Temporary ASP.NET Files\"
+    | where ObjectName matches regex CodegenRoot and ObjectName matches regex GeneratedFile
+    | where ProcessName matches regex IisWorker or ProcessName matches regex VbCompiler
+    // WriteData (bit 1) or AppendData (bit 2), including combined access masks.
+    | where AccessMask matches regex @"(?i)^0x[0-9a-f]*[2-7a-f]$"
+    | project Computer, SubjectLogonId, WriteTime = TimeGenerated, WriteRecord = RecordNumber,
+              Writer = ProcessName, GeneratedPath = ObjectName, Bucket = bin(TimeGenerated, Window);
+Reads
+| join kind=inner Writes on Computer, SubjectLogonId, Bucket
+| where WriteTime between (ReadTime .. (ReadTime + Window))
+| where WriteTime > ReadTime or WriteRecord > ReadRecord
+| project ReadTime, WriteTime, Delay = WriteTime - ReadTime, Computer, SubjectLogonId,
+          PagePath, Writer, GeneratedPath, ReadRecord, WriteRecord
+| order by ReadTime desc, WriteTime asc
