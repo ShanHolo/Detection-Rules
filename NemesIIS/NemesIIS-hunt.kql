@@ -1,0 +1,63 @@
+// NemesIIS (CVE-2026-142748) hunting for Microsoft Defender XDR.
+// Adapted from the IIS hunting query credited to KQLWizard.
+// Set WebRoot to the site's physical content directory, without a trailing backslash.
+// This query has not been run against the target Defender XDR tenant.
+let Lookback = 7d;
+let CorrelationWindow = 10m;
+let WebRoot = @"C:\inetpub\wwwroot";
+let TargetCve = "CVE-2026-142748";
+let CveDevices =
+    DeviceTvmSoftwareVulnerabilities
+    | where CveId == TargetCve
+    | distinct DeviceId;
+let Exposure =
+    DeviceInfo
+    | summarize arg_max(Timestamp, IsInternetFacing) by DeviceId
+    | project DeviceId, InternetFacingLatest = IsInternetFacing;
+let WebFiles =
+    DeviceFileEvents
+    | where Timestamp >= ago(Lookback)
+    | where ActionType in ("FileCreated", "FileModified", "FileRenamed")
+    | where FileName matches regex @"(?i)\.(aspx|ashx|asmx)$"
+    | where FolderPath =~ WebRoot or FolderPath startswith strcat(WebRoot, "\\")
+    | project Timestamp, DeviceId, DeviceName, ReportId, ActionType,
+              WebFile = strcat(FolderPath, "\\", FileName),
+              Actor = InitiatingProcessFileName, WorkerId = InitiatingProcessUniqueId;
+let IisChildren =
+    DeviceProcessEvents
+    | where Timestamp >= ago(Lookback)
+    | where ActionType == "ProcessCreated"
+    | where InitiatingProcessFileName =~ "w3wp.exe"
+    | where FileName in~ (
+        "bitsadmin.exe", "cmd.exe", "cscript.exe", "certutil.exe", "curl.exe",
+        "mshta.exe", "net.exe", "net1.exe", "powershell.exe", "pwsh.exe",
+        "rundll32.exe", "regsvr32.exe", "schtasks.exe", "sc.exe", "wscript.exe")
+    | project Timestamp, DeviceId, DeviceName, ReportId, ActionType,
+              Actor = InitiatingProcessFileName, WorkerId = InitiatingProcessUniqueId,
+              ChildProcess = FileName, CommandLine = ProcessCommandLine;
+let RelatedWrites =
+    WebFiles
+    | where Actor =~ "w3wp.exe" and isnotempty(WorkerId)
+    | project DeviceId, WorkerId, FileTime = Timestamp, WebFile
+    | join kind=inner (
+        IisChildren
+        | where isnotempty(WorkerId)
+        | project DeviceId, WorkerId, Timestamp, ReportId
+    ) on DeviceId, WorkerId
+    | where Timestamp between (FileTime .. (FileTime + CorrelationWindow))
+    | summarize arg_max(FileTime, WebFile) by DeviceId, Timestamp, ReportId;
+union
+    (WebFiles
+     | extend Priority = 3, Signal = "Web file created, modified or renamed"),
+    (IisChildren
+     | join kind=leftouter RelatedWrites on DeviceId, Timestamp, ReportId
+     | extend Priority = iff(isnotnull(FileTime), 1, 2),
+              Signal = iff(isnotnull(FileTime),
+                           "Same worker: web file change followed by child process",
+                           "IIS child process for review"))
+| extend CveListedInTVM = DeviceId in (CveDevices)
+| join kind=leftouter Exposure on DeviceId
+| project Timestamp, Priority, Signal, DeviceName, ActionType, Actor, WebFile,
+          FileTime, ChildProcess, CommandLine, WorkerId, CveListedInTVM,
+          InternetFacingLatest, DeviceId, ReportId
+| order by Priority asc, Timestamp desc
