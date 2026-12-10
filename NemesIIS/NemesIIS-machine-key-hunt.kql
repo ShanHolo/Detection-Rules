@@ -1,0 +1,14 @@
+// Microsoft Defender XDR | IIS process activity targeting ASP.NET machine keys
+// Companion to the NemesIIS webshell hunt. Lookback: 7 days.
+// Source: https://www.crowdstrike.com/en-us/blog/crowdstrike-responds-to-exploitation-nemesiis/
+// Review hits against the application pool's normal activity and IIS request logs.
+DeviceProcessEvents
+| where Timestamp >= ago(7d) and ActionType == "ProcessCreated"
+| where InitiatingProcessFileName =~ "w3wp.exe" or InitiatingProcessParentFileName =~ "w3wp.exe"
+| where ProcessCommandLine contains "machineKey" or ProcessCommandLine contains "AutoGenKeys"
+| extend IISRelation = iff(InitiatingProcessFileName =~ "w3wp.exe", "Child", "Grandchild")
+| project Timestamp, DeviceName, IISRelation, AccountDomain, AccountName,
+          Grandparent = InitiatingProcessParentFileName, Parent = InitiatingProcessFileName,
+          Process = FileName, ProcessCommandLine, ParentCommandLine = InitiatingProcessCommandLine,
+          DeviceId, ProcessUniqueId, InitiatingProcessUniqueId, ReportId
+| order by Timestamp desc
